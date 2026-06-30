@@ -29,3 +29,13 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local planning and assistant documents
+AGENTS.md
+CLAUDE.md
+PROJECT_SUMMARY.md
+DEVELOPMENT_DESIGN.md
+DEVELOPMENT_DESIGN_REVISED.md
+GITHUB_UPLOAD_CHECKLIST.md
+需求.md
+装备系统.md

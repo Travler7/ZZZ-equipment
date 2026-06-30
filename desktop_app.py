@@ -5,18 +5,21 @@ import json
 import sqlite3
 import sys
 import zipfile
-from collections import Counter
 from datetime import datetime
 from html import escape
 from pathlib import Path
 from tkinter import BOTH, END, LEFT, RIGHT, X, BooleanVar, Menu, StringVar, Tk, filedialog, messagebox
 from tkinter import ttk
 
+from predictors import predict_frequency
+
 
 APP_TITLE = "装备强化预测 · 数据与预测"
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 DB_PATH = DATA_DIR / "equipment_events.sqlite3"
+SCHEMA_VERSION = "2"
+CURRENT_SESSION_KEY = "current_session_id"
 
 SUB_POOL = ["生命", "攻击", "防御", "暴击%", "爆伤%", "生命%", "攻击%", "防御%", "异常精通", "穿透值"]
 MAIN_POOL = [
@@ -55,8 +58,14 @@ def event_type(subs_before: list[str | None]) -> str:
     return "full" if len([item for item in subs_before if item]) >= 4 else "fill"
 
 
-def default_export_name(extension: str) -> str:
-    return f"{datetime.now().strftime('%Y%m%d')}-装备强化记录.{extension}"
+def default_session_export_name(session_id: str, extension: str) -> str:
+    return f"{session_id}-装备强化记录.{extension}"
+
+
+def get_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
 
 
 class EquipmentApp:
@@ -72,6 +81,8 @@ class EquipmentApp:
         self.seq_var = StringVar()
         self.status_var = StringVar(value="准备录入")
         self.last_update_var = StringVar(value="最后更新：暂无")
+        self.model_source_var = StringVar(value="Top-K 预测（Uniform）")
+        self.current_session_id = ""
         self.selected_event_id: int | None = None
         self.sub_vars = {affix: BooleanVar(value=False) for affix in SUB_POOL}
         self.sub_order: list[str] = []
@@ -84,7 +95,8 @@ class EquipmentApp:
 
     def init_db(self) -> None:
         DATA_DIR.mkdir(exist_ok=True)
-        with sqlite3.connect(DB_PATH) as conn:
+        with get_connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS events (
@@ -101,16 +113,103 @@ class EquipmentApp:
                 )
                 """
             )
+            self.ensure_column(conn, "events", "session_id", "TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS model_versions (
+                    version_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    version_name TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    model_type TEXT NOT NULL,
+                    train_samples INTEGER NOT NULL,
+                    top1_accuracy REAL,
+                    top3_accuracy REAL,
+                    ece REAL,
+                    checkpoint_path TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS app_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO app_metadata (key, value) VALUES (?, ?)",
+                ("schema_version", SCHEMA_VERSION),
+            )
+            self.backfill_missing_sessions(conn)
+            self.current_session_id = self.load_or_create_session(conn)
+
+    def ensure_column(self, conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def backfill_missing_sessions(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            UPDATE events
+            SET session_id = substr(timestamp, 1, 10)
+            WHERE session_id = ''
+            """
+        )
+
+    def load_or_create_session(self, conn: sqlite3.Connection) -> str:
+        today_prefix = f"{datetime.now().strftime('%Y%m%d')}-"
+        row = conn.execute("SELECT value FROM app_metadata WHERE key = ?", (CURRENT_SESSION_KEY,)).fetchone()
+        if row and row[0] and str(row[0]).startswith(today_prefix):
+            return row[0]
+        session_id = self.next_session_id(conn)
+        self.save_current_session(conn, session_id)
+        return session_id
+
+    def next_session_id(self, conn: sqlite3.Connection) -> str:
+        today = datetime.now().strftime("%Y%m%d")
+        prefix = f"{today}-"
+        rows = conn.execute(
+            "SELECT session_id FROM events WHERE session_id LIKE ?",
+            (f"{prefix}%",),
+        ).fetchall()
+        used_numbers = []
+        for row in rows:
+            suffix = str(row[0]).replace(prefix, "", 1)
+            if suffix.isdigit():
+                used_numbers.append(int(suffix))
+        next_number = max(used_numbers, default=0) + 1
+        return f"{prefix}{next_number:03d}"
+
+    def save_current_session(self, conn: sqlite3.Connection, session_id: str) -> None:
+        conn.execute(
+            "INSERT OR REPLACE INTO app_metadata (key, value) VALUES (?, ?)",
+            (CURRENT_SESSION_KEY, session_id),
+        )
 
     def build_menu(self) -> None:
         menubar = Menu(self.root)
         settings_menu = Menu(menubar, tearoff=False)
         export_menu = Menu(settings_menu, tearoff=False)
 
-        export_menu.add_command(label="导出 Excel（.xlsx）", command=self.export_excel)
-        export_menu.add_command(label="导出 JSON（训练格式）", command=self.export_json)
-        export_menu.add_command(label="导出 CSV（表格格式）", command=self.export_csv)
+        export_menu.add_command(label="导出当前批次 Excel（.xlsx）", command=self.export_current_excel)
+        export_menu.add_command(label="导出当前批次 JSON（训练格式）", command=self.export_current_json)
+        export_menu.add_command(label="导出当前批次 CSV（表格格式）", command=self.export_current_csv)
+        export_menu.add_separator()
+        export_menu.add_command(label="导出全部历史 Excel（.xlsx）", command=self.export_all_excel)
+        export_menu.add_command(label="导出全部历史 JSON（训练格式）", command=self.export_all_json)
+        export_menu.add_command(label="导出全部历史 CSV（表格格式）", command=self.export_all_csv)
         settings_menu.add_cascade(label="导出数据", menu=export_menu)
+        session_menu = Menu(settings_menu, tearoff=False)
+        session_menu.add_command(label="新建批次并清空表格", command=self.start_new_session)
+        session_menu.add_command(label="查看当前批次", command=self.show_session_info)
+        settings_menu.add_cascade(label="记录批次", menu=session_menu)
+        model_menu = Menu(settings_menu, tearoff=False)
+        model_menu.add_command(label="查看模型信息", command=self.show_model_info)
+        model_menu.add_command(label="刷新预测", command=self.refresh_analysis)
+        settings_menu.add_cascade(label="模型", menu=model_menu)
         settings_menu.add_separator()
         settings_menu.add_command(label="退出", command=self.root.destroy)
 
@@ -208,7 +307,7 @@ class EquipmentApp:
         ttk.Button(editor, text="保存备注", command=self.save_note).pack(side=LEFT)
 
     def build_right(self, parent: ttk.Frame) -> None:
-        ttk.Label(parent, text="Top-K 预测（频率基线）", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+        ttk.Label(parent, textvariable=self.model_source_var, font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
         self.top_list = ttk.Treeview(parent, columns=("affix", "prob"), show="headings", height=4)
         self.top_list.heading("affix", text="词条")
         self.top_list.heading("prob", text="概率")
@@ -288,14 +387,14 @@ class EquipmentApp:
             return
 
         allowed = allowed_set(main, subs)
-        with sqlite3.connect(DB_PATH) as conn:
+        with get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO events (
                     timestamp, main_stat, subs_before, strengthen_seq, allowed_set,
-                    hit_affix, event_type, notes, meta
+                    hit_affix, event_type, notes, meta, session_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     datetime.now().isoformat(timespec="seconds"),
@@ -307,15 +406,22 @@ class EquipmentApp:
                     event_type(subs),
                     self.note_var.get().strip(),
                     json.dumps({"player_id": "main", "game_version": ""}, ensure_ascii=False),
+                    self.current_session_id,
                 ),
             )
         self.status_var.set("已新增强化事件")
         self.load_events()
 
-    def fetch_events(self) -> list[dict]:
-        with sqlite3.connect(DB_PATH) as conn:
+    def fetch_events(self, session_id: str | None = None) -> list[dict]:
+        with get_connection() as conn:
             conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT * FROM events ORDER BY event_id ASC").fetchall()
+            if session_id is None:
+                rows = conn.execute("SELECT * FROM events ORDER BY event_id ASC").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE session_id = ? ORDER BY event_id ASC",
+                    (session_id,),
+                ).fetchall()
         events = []
         for row in rows:
             events.append(
@@ -330,12 +436,14 @@ class EquipmentApp:
                     "event_type": row["event_type"],
                     "notes": row["notes"],
                     "meta": json.loads(row["meta"]),
+                    "session_id": row["session_id"],
                 }
             )
         return events
 
     def load_events(self) -> None:
-        self.events = self.fetch_events()
+        self.events = self.fetch_events(self.current_session_id)
+        self.all_events = self.fetch_events()
         self.tree.delete(*self.tree.get_children())
         for event in self.events:
             subs = event["subs_before"]
@@ -358,7 +466,11 @@ class EquipmentApp:
             self.tree.selection_set(str(self.selected_event_id))
             self.tree.focus(str(self.selected_event_id))
             self.highlight_selected_row()
-        self.status_var.set(f"已记录次数：{len(self.events)}")
+        completed = sum(1 for event in self.events if event["hit_affix"])
+        total_completed = sum(1 for event in self.all_events if event["hit_affix"])
+        self.status_var.set(
+            f"当前批次：{self.current_session_id} | 当前：{len(self.events)} / 完成：{completed} | 历史：{len(self.all_events)} / 完成：{total_completed}"
+        )
         self.last_update_var.set(f"最后更新：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         self.refresh_analysis()
 
@@ -425,7 +537,7 @@ class EquipmentApp:
                 f"允许命中：{', '.join(event['allowed_set'])}",
             )
             return
-        with sqlite3.connect(DB_PATH) as conn:
+        with get_connection() as conn:
             conn.execute("UPDATE events SET hit_affix = ? WHERE event_id = ?", (hit, event["event_id"]))
         self.status_var.set("命中词条已保存")
         self.load_events()
@@ -435,14 +547,17 @@ class EquipmentApp:
         if not event:
             messagebox.showwarning(APP_TITLE, "请先选择一行记录")
             return
-        with sqlite3.connect(DB_PATH) as conn:
+        with get_connection() as conn:
             conn.execute("UPDATE events SET notes = ? WHERE event_id = ?", (self.note_var.get(), event["event_id"]))
         self.status_var.set("备注已保存")
         self.load_events()
 
     def undo_latest(self) -> None:
-        with sqlite3.connect(DB_PATH) as conn:
-            row = conn.execute("SELECT event_id FROM events ORDER BY event_id DESC LIMIT 1").fetchone()
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT event_id FROM events WHERE session_id = ? ORDER BY event_id DESC LIMIT 1",
+                (self.current_session_id,),
+            ).fetchone()
             if not row:
                 messagebox.showinfo(APP_TITLE, "没有可撤销的记录")
                 return
@@ -452,48 +567,126 @@ class EquipmentApp:
 
     def refresh_analysis(self) -> None:
         main = self.main_stat.get()
-        current_allowed = allowed_set(main, normalize_subs(self.current_subs()))
-        hits = [event["hit_affix"] for event in getattr(self, "events", []) if event["hit_affix"]]
-        counts = Counter(hits)
+        subs = normalize_subs(self.current_subs())
+        current_allowed = allowed_set(main, subs)
+        current_event_type = event_type(subs)
+        all_events = getattr(self, "all_events", getattr(self, "events", []))
+        prediction = predict_frequency(all_events, current_allowed, main, subs, current_event_type)
 
         self.top_list.delete(*self.top_list.get_children())
-        total_allowed_hits = sum(counts[item] for item in current_allowed)
-        for affix in sorted(current_allowed, key=lambda item: (-counts[item], item))[:3]:
-            probability = counts[affix] / total_allowed_hits if total_allowed_hits else 1 / max(1, len(current_allowed))
+        for affix, probability in prediction.predictions[:3]:
             self.top_list.insert("", END, values=(affix, f"{probability:.0%}"))
+        self.model_source_var.set(f"Top-K 预测（{self.source_label(prediction.source)}）")
 
         self.mask_list.delete(*self.mask_list.get_children())
         for affix in SUB_POOL:
             self.mask_list.insert("", END, values=(affix, "可选" if affix in current_allowed else "禁止"))
 
         events = getattr(self, "events", [])
-        violations = sum(1 for event in events if event["hit_affix"] and event["hit_affix"] not in event["allowed_set"])
+        all_events = getattr(self, "all_events", events)
+        violations = sum(1 for event in all_events if event["hit_affix"] and event["hit_affix"] not in event["allowed_set"])
         completed = sum(1 for event in events if event["hit_affix"])
-        self.quality_label.configure(text=f"样本量：{len(events)}\n已完成：{completed}\nmask违规：{violations}")
+        total_completed = sum(1 for event in all_events if event["hit_affix"])
+        self.quality_label.configure(
+            text=(
+                f"当前批次：{len(events)}\n"
+                f"当前完成：{completed}\n"
+                f"历史总数：{len(all_events)}\n"
+                f"历史完成：{total_completed}\n"
+                f"mask违规：{violations}\n"
+                f"预测来源：{self.source_label(prediction.source)}"
+            )
+        )
 
-    def export_json(self) -> None:
+    def source_label(self, source: str) -> str:
+        labels = {
+            "uniform": "均匀基线",
+            "global_frequency": "全局频率",
+            "event_type_frequency": "状态频率",
+            "conditional_frequency": "条件频率",
+            "conditional_frequency_exact": "精细条件频率",
+        }
+        return labels.get(source, source)
+
+    def show_model_info(self) -> None:
+        events = getattr(self, "events", self.fetch_events(self.current_session_id))
+        all_events = getattr(self, "all_events", self.fetch_events())
+        completed = sum(1 for event in events if event["hit_affix"])
+        total_completed = sum(1 for event in all_events if event["hit_affix"])
+        source = self.model_source_var.get().replace("Top-K 预测（", "").replace("）", "")
+        messagebox.showinfo(
+            APP_TITLE,
+            "当前模型信息\n\n"
+            f"模式：本地频率预测\n"
+            f"当前来源：{source}\n"
+            f"当前批次：{self.current_session_id}\n"
+            f"当前批次样本：{len(events)}\n"
+            f"当前批次已完成：{completed}\n"
+            f"历史总样本：{len(all_events)}\n"
+            f"历史已完成：{total_completed}\n"
+            f"规则：0~20 均匀基线，20~100 全局频率，100+ 条件频率优先",
+        )
+
+    def start_new_session(self) -> None:
+        if self.events:
+            confirmed = messagebox.askyesno(
+                APP_TITLE,
+                "将创建新的记录批次，并清空当前表格显示。\n\n历史数据不会删除，仍可用于预测和全部历史导出。\n\n是否继续？",
+            )
+            if not confirmed:
+                return
+        with get_connection() as conn:
+            self.current_session_id = self.next_session_id(conn)
+            self.save_current_session(conn, self.current_session_id)
+        self.selected_event_id = None
+        self.hit_var.set("")
+        self.note_var.set("")
+        self.status_var.set(f"已新建批次：{self.current_session_id}")
+        self.load_events()
+
+    def show_session_info(self) -> None:
+        messagebox.showinfo(
+            APP_TITLE,
+            "当前记录批次\n\n"
+            f"批次：{self.current_session_id}\n"
+            f"当前批次记录：{len(getattr(self, 'events', []))}\n"
+            f"历史总记录：{len(getattr(self, 'all_events', []))}",
+        )
+
+    def export_current_json(self) -> None:
+        self.export_json(self.fetch_events(self.current_session_id), self.current_session_id, "导出当前批次 JSON（训练格式）")
+
+    def export_all_json(self) -> None:
+        self.export_json(self.fetch_events(), datetime.now().strftime("%Y%m%d-全部历史"), "导出全部历史 JSON（训练格式）")
+
+    def export_json(self, events: list[dict], name_prefix: str, title: str) -> None:
         target = filedialog.asksaveasfilename(
-            title="导出 JSON（训练格式）",
+            title=title,
             defaultextension=".json",
             filetypes=[("JSON 文件", "*.json")],
-            initialfile=default_export_name("json"),
+            initialfile=default_session_export_name(name_prefix, "json"),
         )
         if not target:
             return
-        Path(target).write_text(json.dumps(self.fetch_events(), ensure_ascii=False, indent=2), encoding="utf-8-sig")
+        Path(target).write_text(json.dumps(events, ensure_ascii=False, indent=2), encoding="utf-8-sig")
         self.status_var.set("JSON 已导出")
         messagebox.showinfo(APP_TITLE, f"JSON 已导出：\n{target}")
 
-    def export_csv(self) -> None:
+    def export_current_csv(self) -> None:
+        self.export_csv(self.fetch_events(self.current_session_id), self.current_session_id, "导出当前批次 CSV（表格格式）")
+
+    def export_all_csv(self) -> None:
+        self.export_csv(self.fetch_events(), datetime.now().strftime("%Y%m%d-全部历史"), "导出全部历史 CSV（表格格式）")
+
+    def export_csv(self, events: list[dict], name_prefix: str, title: str) -> None:
         target = filedialog.asksaveasfilename(
-            title="导出 CSV（表格格式）",
+            title=title,
             defaultextension=".csv",
             filetypes=[("CSV 文件", "*.csv")],
-            initialfile=default_export_name("csv"),
+            initialfile=default_session_export_name(name_prefix, "csv"),
         )
         if not target:
             return
-        events = self.fetch_events()
         with Path(target).open("w", encoding="utf-8-sig", newline="") as file:
             writer = csv.DictWriter(
                 file,
@@ -509,6 +702,7 @@ class EquipmentApp:
                     "allowed_set",
                     "hit_affix",
                     "event_type",
+                    "session_id",
                     "notes",
                 ],
             )
@@ -528,22 +722,29 @@ class EquipmentApp:
                         "allowed_set": "|".join(event["allowed_set"]),
                         "hit_affix": event["hit_affix"],
                         "event_type": event["event_type"],
+                        "session_id": event["session_id"],
                         "notes": event["notes"],
                     }
                 )
         self.status_var.set("CSV 已导出")
         messagebox.showinfo(APP_TITLE, f"CSV 已导出：\n{target}")
 
-    def export_excel(self) -> None:
+    def export_current_excel(self) -> None:
+        self.export_excel(self.fetch_events(self.current_session_id), self.current_session_id, "导出当前批次 Excel（.xlsx）")
+
+    def export_all_excel(self) -> None:
+        self.export_excel(self.fetch_events(), datetime.now().strftime("%Y%m%d-全部历史"), "导出全部历史 Excel（.xlsx）")
+
+    def export_excel(self, events: list[dict], name_prefix: str, title: str) -> None:
         target = filedialog.asksaveasfilename(
-            title="导出 Excel（.xlsx）",
+            title=title,
             defaultextension=".xlsx",
             filetypes=[("Excel 文件", "*.xlsx")],
-            initialfile=default_export_name("xlsx"),
+            initialfile=default_session_export_name(name_prefix, "xlsx"),
         )
         if not target:
             return
-        self.write_xlsx(Path(target), self.fetch_events())
+        self.write_xlsx(Path(target), events)
         self.status_var.set("Excel 已导出")
         messagebox.showinfo(APP_TITLE, f"Excel 已导出：\n{target}")
 
@@ -572,6 +773,7 @@ class EquipmentApp:
             "allowed_set",
             "hit_affix",
             "event_type",
+            "session_id",
             "notes",
         ]
 
@@ -589,6 +791,7 @@ class EquipmentApp:
             "|".join(event["allowed_set"]),
             event["hit_affix"],
             event["event_type"],
+            event["session_id"],
             event["notes"],
         ]
 
